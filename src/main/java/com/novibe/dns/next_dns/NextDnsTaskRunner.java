@@ -25,6 +25,22 @@ public class NextDnsTaskRunner extends DnsTaskRunner {
     private final NextDnsRewriteService nextDnsRewriteService;
     private final NextDnsDenyService nextDnsDenyService;
 
+    // Verified from the user's network. Never infer availability from a hosted runner.
+    private static final String OPENAI_IP = "109.120.187.249";
+    private static final List<String> OPENAI_DOMAINS = List.of(
+            "chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com");
+
+    static void pinOpenAiRoutes(Map<String, CreateRewriteDto> requests, String repository, int profileNumber) {
+        // Only this fork's first NextDNS profile in GitHub Actions. Local runs and forks keep upstream behavior.
+        if (!"dtHofff/DnsConf".equalsIgnoreCase(repository) || profileNumber != 1) {
+            return;
+        }
+        for (String domain : OPENAI_DOMAINS) {
+            requests.put(domain, new CreateRewriteDto(domain, OPENAI_IP));
+        }
+        Log.common("Pinned four OpenAI rewrites before NextDNS reconciliation");
+    }
+
     @Override
     public void greetingMessage() {
         Log.global("Setting up Profile " + dnsProfile.number() + " (NextDNS)");
@@ -69,6 +85,7 @@ public class NextDnsTaskRunner extends DnsTaskRunner {
 
             Log.step("Prepare rewrites");
             Map<String, CreateRewriteDto> requests = nextDnsRewriteService.buildNewRewrites(overrides);
+            pinOpenAiRoutes(requests, System.getenv("GITHUB_REPOSITORY"), dnsProfile.number());
             List<CreateRewriteDto> createRewriteDtos = nextDnsRewriteService.cleanupOutdatedAndExcluded(requests);
 
             Log.step("Save rewrites");
