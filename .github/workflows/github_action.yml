@@ -58,6 +58,9 @@ jobs:
               a = lookup('dns.magicdns.ru', d)
               if a is None:
                   a = lookup('api.magicinfo.art', d)
+              if a is None:
+                  time.sleep(1)
+                  a = lookup('dns.magicdns.ru', d)
               b = lookup('dns.comss.one', d) if not (a or set()) & magic else set()
               return d, a, b
 
@@ -75,7 +78,7 @@ jobs:
                   if first or second:
                       routes[d] = sorted(first or second)[0]
                       counts['MagicDNS routes' if first else 'Comss routes'] += 1
-                  elif a is None or (comss and b is None):
+                  elif (a is None and not b) or (comss and b is None):
                       unknown.append(d)
                   else:
                       counts['direct'] += 1
@@ -83,8 +86,77 @@ jobs:
           print('Repeated Comss answers for review', [(ip,n) for ip,n in answers.most_common(8) if n>=3])
           for d in ['claude.ai','anthropic.com','gemini.google.com','geminiweb-pa.clients6.google.com']:
               print(d, routes.get(d, 'unresolved' if d in unknown else 'direct'))
-          if counts['MagicDNS replies'] < 340 or counts['MagicDNS routes'] < 2:
+          if counts['MagicDNS replies'] < 340 or counts['MagicDNS routes'] < 50:
               raise SystemExit('Unhealthy relay discovery. No profile writes.')
           with open('plan.json','w') as f:
               json.dump([sorted(names),routes,unknown],f)
+          PY
+      - name: Apply and verify NextDNS rewrites
+        if: github.event_name == 'schedule' || inputs.apply
+        env:
+          CLIENT_ID: ${{ secrets.CLIENT_ID }}
+          AUTH_SECRET: ${{ secrets.AUTH_SECRET }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, time, requests
+
+          with open('plan.json') as f:
+              names, routes, unknown = json.load(f)
+          managed = set(names) | {'dnstest.geohide.ru'}
+          profile = os.environ['CLIENT_ID'].strip()
+          if not re.fullmatch('[a-z0-9]{6}', profile) or not os.environ['AUTH_SECRET']:
+              raise SystemExit('Expected one NextDNS profile')
+          base = 'https://api.nextdns.io/profiles/' + profile + '/rewrites'
+          session = requests.Session()
+          session.headers['X-Api-Key'] = os.environ['AUTH_SECRET']
+
+          def api(method, path='', body=None):
+              for attempt in range(4):
+                  res = session.request(method, base + path, json=body, timeout=25, allow_redirects=False)
+                  if res.status_code == 429:
+                      time.sleep(65)
+                      continue
+                  if not 200 <= res.status_code < 300:
+                      raise SystemExit(f'NextDNS {method} failed: HTTP {res.status_code}')
+                  data = res.json() if res.content.strip() else {}
+                  if data.get('errors'):
+                      raise SystemExit(f'NextDNS refused {method}')
+                  return data
+              raise SystemExit('NextDNS request limit')
+
+          def read_rules():
+              result = api('GET')
+              if ((result.get('meta') or {}).get('pagination') or {}).get('cursor'):
+                  raise SystemExit('Refusing partial NextDNS data')
+              return result['data']
+
+          def pairs(rows):
+              return {(r['name'],r['content']) for r in rows}
+
+          before = read_rules()
+          current = pairs(before)
+          if not any(d in managed for d, ip in current):
+              raise SystemExit('Unexpected profile')
+          # Preserve only verified relay routes on lookup failure, never an obsolete provider.
+          keep = {(d,ip) for d,ip in current if d not in managed or
+                  (d in unknown and ip in {'109.120.187.249','217.144.190.216'})}
+          target = keep | set(routes.items())
+          add = sorted(target-current)
+          remove = [r for r in before if (r['name'],r['content']) not in target]
+          print('Plan: add', len(add), 'remove', len(remove), 'preserve unresolved', len(unknown), flush=True)
+          if len(current)+len(add)>500:
+              raise SystemExit('Not enough room for safe add-before-remove')
+          for d, ip in add:
+              api('POST',body={'name':d, 'content':ip})
+          if add and not target <= pairs(read_rules()):
+              raise SystemExit('New routes not confirmed. No removal.')
+          for i,r in enumerate(remove,1):
+              if not re.fullmatch('[a-zA-Z0-9_-]+',str(r['id'])):
+                  raise SystemExit('Invalid rewrite ID')
+              api('DELETE','/'+str(r['id']))
+              if i % 30 == 0: print('Removed', i, 'of', len(remove), flush=True)
+          after = read_rules()
+          if pairs(after) != target:
+              raise SystemExit('Verification failed. Check concurrent changes.')
+          print('Verified', len(after), 'rules including the four OpenAI pins')
           PY
