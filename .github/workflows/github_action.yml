@@ -34,8 +34,8 @@ jobs:
           import dns.message, dns.rdatatype, dns.rcode, urllib.request
 
           names = set(os.environ['ROUTE_DOMAINS'].split())
-          pins = dict.fromkeys('chatgpt.com openai.com oaistatic.com oaiusercontent.com'.split(), '109.120.187.249')
-          if len(names) != 384 or not pins.keys() <= names or any(not re.fullmatch(r'[a-z0-9.-]+', d) for d in names):
+          pins = dict.fromkeys('chatgpt.com openai.com oaistatic.com oaiusercontent.com claude.ai claude.com claudeusercontent.com anthropic.com gemini.google gemini.google.com gemini.gstatic.com geminiweb-pa.clients.google.com geminiweb-pa.clients6.google.com robinfrontend-pa.googleapis.com'.split(), '109.120.187.249')
+          if len(names) != 384 or any(not re.fullmatch(r'[a-z0-9.-]+', d) for d in names):
               raise SystemExit('Expected the complete list of 384 managed domains')
           magic = {'217.144.190.216', '109.120.187.249'}
           comss = set()  # Never pin ordinary CDN answers. Only reviewed relay IPs belong here.
@@ -64,6 +64,8 @@ jobs:
               b = lookup('dns.comss.one', d) if not (a or set()) & magic else set()
               return d, a, b
 
+          # Include manually verified domains outside the discovery list (gemini.gstatic.com).
+          names.update(pins)
           routes = dict(pins)
           unknown = []
           counts = collections.Counter()
@@ -158,5 +160,5 @@ jobs:
           after = read_rules()
           if pairs(after) != target:
               raise SystemExit('Verification failed. Check concurrent changes.')
-          print('Verified', len(after), 'rules including the four OpenAI pins')
+          print('Verified', len(after), 'rules including the ChatGPT, Claude and Gemini pins')
           PY
