@@ -4,45 +4,87 @@ on:
   schedule:
     - cron: '30 1 * * *' # 04:30 MSK (01:30 UTC)
   workflow_dispatch:
+    inputs:
+      apply:
+        description: Apply the reviewed plan to NextDNS
+        type: boolean
+        default: false
 
-# Two runs at once read and write the same dns profile, so a new run replaces the one in progress
+# Do not interrupt a running migration.
 concurrency:
   group: ${{ github.workflow }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
+permissions:
+  contents: read
 jobs:
   build:
+    if: github.repository == 'dtHofff/DnsConf' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: DNS
-
-    env:
-      DNS: ${{ vars.DNS }}
-      BLOCK: ${{ vars.BLOCK }}
-      REDIRECT: ${{ vars.REDIRECT }}
-      EXCLUDE_REDIRECT: ${{ vars.EXCLUDE_REDIRECT }}
-      DONOR_DNS: ${{ vars.DONOR_DNS }}
-      COMPRESS: ${{ vars.COMPRESS }}
-
-      CLIENT_ID: ${{ secrets.CLIENT_ID }}
-      AUTH_SECRET: ${{ secrets.AUTH_SECRET }}
-
-      TZ: Europe/Moscow
-
+    timeout-minutes: 40
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Set up JDK 26
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '26'
-          cache: maven
-
-      - name: Build with Maven
-        run: mvn -B clean package
-
-      - name: Run application
+      - name: Resolve managed names with MagicDNS and Comss
+        env:
+          ROUTE_DOMAINS: ${{ vars.ROUTE_DOMAINS }}
         run: |
-          echo "Starting application..."
-          java --enable-preview -jar target/*.jar
+          python3 -m pip install --quiet dnspython==2.8.0
+          python3 - <<'PY'
+          import os, re, json, concurrent.futures, collections, ipaddress, time
+          import dns.message, dns.rdatatype, dns.rcode, urllib.request
+
+          names = set(os.environ['ROUTE_DOMAINS'].split())
+          pins = dict.fromkeys('chatgpt.com openai.com oaistatic.com oaiusercontent.com'.split(), '109.120.187.249')
+          if len(names) != 384 or not pins.keys() <= names or any(not re.fullmatch(r'[a-z0-9.-]+', d) for d in names):
+              raise SystemExit('Expected the complete list of 384 managed domains')
+          magic = {'217.144.190.216', '109.120.187.249'}
+          comss = set()  # Never pin ordinary CDN answers. Only reviewed relay IPs belong here.
+
+          def lookup(host, name):
+              q = dns.message.make_query(name + '.', 'A', id=0)
+              req = urllib.request.Request('https://' + host + '/dns-query', data=q.to_wire(),
+                  headers={'Content-Type':'application/dns-message', 'Accept':'application/dns-message'})
+              try:
+                  with urllib.request.urlopen(req, timeout=5) as response:
+                      reply = dns.message.from_wire(response.read(65536))
+                  if not q.is_response(reply) or reply.rcode() not in (0, 3):
+                      return None
+                  return {r.address for rr in reply.answer if rr.rdtype == dns.rdatatype.A for r in rr
+                          if ipaddress.ip_address(r.address).is_global and not ipaddress.ip_address(r.address).is_multicast}
+              except Exception:
+                  return None
+
+          def resolve(d):
+              a = lookup('dns.magicdns.ru', d)
+              if a is None:
+                  a = lookup('api.magicinfo.art', d)
+              b = lookup('dns.comss.one', d) if not (a or set()) & magic else set()
+              return d, a, b
+
+          routes = dict(pins)
+          unknown = []
+          counts = collections.Counter()
+          answers = collections.Counter()
+          with concurrent.futures.ThreadPoolExecutor(6) as pool:
+              for d, a, b in pool.map(resolve, sorted(names - pins.keys())):
+                  if a is not None: counts['MagicDNS replies'] += 1
+                  if b is not None and not (a or set()) & magic: counts['Comss replies'] += 1
+                  answers.update(b or set())
+                  first = (a or set()) & magic
+                  second = (b or set()) & comss
+                  if first or second:
+                      routes[d] = sorted(first or second)[0]
+                      counts['MagicDNS routes' if first else 'Comss routes'] += 1
+                  elif a is None or (comss and b is None):
+                      unknown.append(d)
+                  else:
+                      counts['direct'] += 1
+          print('DNS summary', dict(counts), 'unresolved', len(unknown), 'pinned', len(pins))
+          print('Repeated Comss answers for review', [(ip,n) for ip,n in answers.most_common(8) if n>=3])
+          for d in ['claude.ai','anthropic.com','gemini.google.com','geminiweb-pa.clients6.google.com']:
+              print(d, routes.get(d, 'unresolved' if d in unknown else 'direct'))
+          if counts['MagicDNS replies'] < 340 or counts['MagicDNS routes'] < 2:
+              raise SystemExit('Unhealthy relay discovery. No profile writes.')
+          with open('plan.json','w') as f:
+              json.dump([sorted(names),routes,unknown],f)
+          PY
